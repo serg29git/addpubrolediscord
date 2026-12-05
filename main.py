@@ -34,7 +34,12 @@ async def on_ready():
     print(f"Бот успешно запущен как {bot.user}")
 
 @bot.command()
-async def addpubrole(ctx, role_name: str, hex_color: str, *args):
+async def addpubrole(ctx, *, raw_args: str = None):
+    # 0. Проверка ввода
+    if not raw_args:
+        await ctx.send("❌ Использование: `!addpubrole <название роли> [цвет] [-c] [-e эмодзи]`\nПример: `!addpubrole супер рыбко #00ff00 -e 🐟 -c`")
+        return
+
     # 1. Проверка роли "Права Администратора"
     admin_role = discord.utils.get(ctx.author.roles, name="Права Администратора")
     is_server_admin = ctx.author.guild_permissions.administrator
@@ -43,38 +48,48 @@ async def addpubrole(ctx, role_name: str, hex_color: str, *args):
         await ctx.send("❌ У вас нет роли **'Права Администратора'** для создания ролей!")
         return
 
-    # 2. Парсинг флагов (-c/--channel, -e/--emoji)
+    # 2. Разбираем строку аргументов
+    tokens = raw_args.split()
     target_channel = ctx.channel
     reaction_emoji = "✅"
+    hex_color = "#3498db" # Дефолтный цвет
+    name_parts = []
 
-    args_list = list(args)
     i = 0
-    while i < len(args_list):
-        arg = args_list[i]
-        if arg in ["-c", "--channel"]:
+    while i < len(tokens):
+        token = tokens[i]
+        if token in ["-c", "--channel"]:
             pub_channel = discord.utils.get(ctx.guild.text_channels, name="публичные-роли")
             if not pub_channel:
                 await ctx.send("❌ Канала **'публичные-роли'** не существует, создайте его!")
                 return
             target_channel = pub_channel
             i += 1
-        elif arg in ["-e", "--emoji"]:
-            if i + 1 < len(args_list):
-                reaction_emoji = args_list[i + 1]
+        elif token in ["-e", "--emoji"]:
+            if i + 1 < len(tokens):
+                reaction_emoji = tokens[i + 1]
                 i += 2
             else:
                 await ctx.send("❌ Вы указали флаг `-e`, но не указали эмодзи! Пример: `-e 🐟`")
                 return
+        elif token.startswith("#") or (len(token) == 6 and all(c in "0123456789abcdefABCDEF" for c in token)):
+            hex_color = token
+            i += 1
         else:
+            name_parts.append(token)
             i += 1
 
-    # 3. Валидация HEX-цвета
+    role_name = " ".join(name_parts).strip()
+    if not role_name:
+        await ctx.send("❌ Укажите название роли! Пример: `!addpubrole супер рыбко -e 🐟`")
+        return
+
+    # 3. Преобразуем HEX в цвет
     clean_hex = hex_color.replace("#", "")
     try:
         color_val = discord.Color(int(clean_hex, 16))
     except ValueError:
-        await ctx.send("❌ Неверный формат HEX-цвета! Пример: `#3498db`")
-        return
+        color_val = discord.Color.blue()
 
     # 4. Создаем роль на сервере
     try:
@@ -84,10 +99,10 @@ async def addpubrole(ctx, role_name: str, hex_color: str, *args):
             reason=f"Создано через !addpubrole от {ctx.author}"
         )
     except discord.Forbidden:
-        await ctx.send("❌ У бота нет прав управлять ролями или его роль слишком низко!")
+        await ctx.send("❌ У бота нет прав управлять ролями или его роль ниже создаваемой!")
         return
 
-    # 5. Делаем Embed с выбранным эмодзи
+    # 5. Делаем Embed
     embed = discord.Embed(
         title="Reaction Roles",
         description=f"Роль **'{role_name}'** добавлена!\nRole **'{role_name}'** added!\n\nНажмите {reaction_emoji} чтобы получить роль.",
@@ -100,7 +115,7 @@ async def addpubrole(ctx, role_name: str, hex_color: str, *args):
     try:
         await msg.add_reaction(reaction_emoji)
     except discord.HTTPException:
-        await ctx.send(f"⚠️ Не удалось поставить реакцию `{reaction_emoji}` (возможно, это кастомный эмодзи с другого сервера). Установлена ✅.")
+        await ctx.send(f"⚠️ Не удалось поставить реакцию `{reaction_emoji}`. Установлена ✅.")
         reaction_emoji = "✅"
         await msg.add_reaction(reaction_emoji)
 
