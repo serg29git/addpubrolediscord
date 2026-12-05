@@ -2,13 +2,10 @@ import os
 import re
 import json
 import asyncio
-import os
-import re
-import json
-import asyncio
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 # 1. Сервер-заглушка для стабильности хостинга
@@ -25,7 +22,7 @@ def run_http_server():
 
 threading.Thread(target=run_http_server, daemon=True).start()
 
-# 2. Настройка бота: префиксы и '!' и '/'
+# 2. Настройка бота
 intents = discord.Intents.default()
 intents.message_content = True
 intents.reactions = True
@@ -56,28 +53,45 @@ role_messages = {}
 
 @bot.event
 async def on_ready():
+    # Мгновенная синхронизация для всех серверов, где находится бот
+    for guild in bot.guilds:
+        try:
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+            print(f"Слэш-команды успешно синхронизированы для сервера: {guild.name}")
+        except Exception as e:
+            print(f"Ошибка синхронизации для {guild.name}: {e}")
+
+    try:
+        await bot.tree.sync()
+    except Exception:
+        pass
+
     print(f"Бот успешно запущен как {bot.user}")
 
-async def resolve_target_channel(ctx):
-    guild_id = str(ctx.guild.id)
+def check_member_admin(member: discord.Member) -> bool:
+    admin_role = discord.utils.get(member.roles, name="Права Администратора")
+    is_server_admin = member.guild_permissions.administrator
+    return bool(admin_role or is_server_admin)
+
+async def resolve_target_channel_for_guild(guild: discord.Guild, sender_send_fn, author_id: int):
+    guild_id = str(guild.id)
     settings = load_settings()
 
-    # 1. Если для сервера уже сохранён конкретный канал
     saved_ch_id = settings.get(guild_id)
     if saved_ch_id:
-        ch = ctx.guild.get_channel(saved_ch_id)
+        ch = guild.get_channel(saved_ch_id)
         if ch:
             return ch
 
-    # 2. Regex Grep: найдёт '🐟 | публичные-роли', 'публичные роли', 'публичные_роли'
     pattern = re.compile(r"публичн.*рол", re.IGNORECASE)
     matching_channels = [
-        ch for ch in ctx.guild.text_channels
+        ch for ch in guild.text_channels
         if pattern.search(ch.name)
     ]
 
     if not matching_channels:
-        await ctx.send("❌ Канал с `публичные роли` в названии не найден! Создайте его.")
+        await sender_send_fn("❌ Канал со словами `публичные роли` в названии не найден! Создайте его.")
         return None
 
     if len(matching_channels) == 1:
@@ -86,21 +100,20 @@ async def resolve_target_channel(ctx):
         save_settings(settings)
         return chosen
 
-    # 3. Найдено несколько совпадений — интерактивный выбор
     number_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"]
     candidates = matching_channels[:len(number_emojis)]
 
-    lines = ["🔍 Найдено несколько похожих каналов. Выберите нужный (выбор сохранится):"]
+    lines = ["🔍 Найдено несколько похожих каналов. Выберите нужный:"]
     for idx, ch in enumerate(candidates):
         lines.append(f"{number_emojis[idx]} — {ch.mention} (`#{ch.name}`)")
 
-    prompt_msg = await ctx.send("\n".join(lines))
+    prompt_msg = await sender_send_fn("\n".join(lines))
     for idx in range(len(candidates)):
         await prompt_msg.add_reaction(number_emojis[idx])
 
     def check(reaction, user):
         return (
-            user.id == ctx.author.id
+            user.id == author_id
             and reaction.message.id == prompt_msg.id
             and str(reaction.emoji) in number_emojis[:len(candidates)]
         )
@@ -111,43 +124,109 @@ async def resolve_target_channel(ctx):
         chosen = candidates[chosen_idx]
         settings[guild_id] = chosen.id
         save_settings(settings)
-        await ctx.send(f"✅ Выбран и сохранён канал: {chosen.mention}")
+        await sender_send_fn(f"✅ Выбран и сохранён канал: {chosen.mention}")
         return chosen
     except asyncio.TimeoutError:
-        await ctx.send("⏱ Время выбора канала истекло. Повторите команду.")
+        await sender_send_fn("⏱ Время выбора канала истекло. Повторите команду.")
         return None
 
-@bot.command(name="setpubchannel")
-async def setpubchannel(ctx, channel: discord.TextChannel = None):
-    admin_role = discord.utils.get(ctx.author.roles, name="Права Администратора")
-    is_server_admin = ctx.author.guild_permissions.administrator
+# ==================== SLASH КОМАНДЫ (/) ====================
 
-    if not admin_role and not is_server_admin:
+@bot.tree.command(name="addpubrole", description="Создать публичную роль по реакции")
+@app_commands.describe(
+    role_name="Название создаваемой роли",
+    color="Цвет в HEX (например #3498db)",
+    emoji="Эмодзи для реакции (по умолчанию ✅)",
+    to_pub_channel="Отправить в канал публичных ролей"
+)
+async def slash_addpubrole(
+    interaction: discord.Interaction,
+    role_name: str,
+    color: str = "#3498db",
+    emoji: str = "✅",
+    to_pub_channel: bool = False
+):
+    if not check_member_admin(interaction.user):
+        await interaction.response.send_message("❌ У вас нет роли **'Права Администратора'**!", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+
+    clean_hex = color.replace("#", "")
+    try:
+        val = int(clean_hex, 16)
+        color_val = discord.Color(val) if 0 <= val <= 0xFFFFFF else discord.Color.blue()
+    except ValueError:
+        color_val = discord.Color.blue()
+
+    try:
+        new_role = await interaction.guild.create_role(
+            name=role_name,
+            color=color_val,
+            reason=f"Создано через /addpubrole от {interaction.user}"
+        )
+    except discord.Forbidden:
+        await interaction.followup.send("❌ У бота нет прав управлять ролями!")
+        return
+    except Exception as e:
+        await interaction.followup.send(f"❌ Ошибка создания роли: `{e}`")
+        return
+
+    target_channel = interaction.channel
+    if to_pub_channel:
+        target_channel = await resolve_target_channel_for_guild(
+            interaction.guild,
+            interaction.followup.send,
+            interaction.user.id
+        )
+        if not target_channel:
+            return
+
+    embed = discord.Embed(
+        title="Reaction Roles",
+        description=f"Роль **'{role_name}'** добавлена!\nRole **'{role_name}'** added!\n\nНажмите {emoji} чтобы получить роль.",
+        color=color_val
+    )
+    embed.set_footer(text=f"ID роли: {new_role.id}")
+
+    msg = await target_channel.send(embed=embed)
+    try:
+        await msg.add_reaction(emoji)
+    except discord.HTTPException:
+        emoji = "✅"
+        await msg.add_reaction(emoji)
+
+    role_messages[msg.id] = {"role_id": new_role.id, "emoji": emoji}
+
+    if target_channel != interaction.channel:
+        await interaction.followup.send(f"✅ Роль **'{role_name}'** создана и отправлена в {target_channel.mention}!")
+    else:
+        await interaction.followup.send(f"✅ Роль **'{role_name}'** создана!")
+
+@bot.tree.command(name="setpubchannel", description="Привязать конкретный канал для публичных ролей")
+@app_commands.describe(channel="Выберите канал для публичных ролей")
+async def slash_setpubchannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not check_member_admin(interaction.user):
+        await interaction.response.send_message("❌ У вас нет роли **'Права Администратора'**!", ephemeral=True)
+        return
+
+    settings = load_settings()
+    settings[str(interaction.guild_id)] = channel.id
+    save_settings(settings)
+    await interaction.response.send_message(f"✅ Канал для публичных ролей установлен: {channel.mention}")
+
+# ==================== ОБЫЧНЫЕ ТЕКСТОВЫЕ КОМАНДЫ (! ИЛИ /) ====================
+
+@bot.command(name="addpubrole")
+async def text_addpubrole(ctx, *, raw_args: str = None):
+    if not raw_args:
+        await ctx.send("❌ Пример:\n`!addpubrole рыба #00ff00 -e 🐟 -c`")
+        return
+
+    if not check_member_admin(ctx.author):
         await ctx.send("❌ У вас нет роли **'Права Администратора'**!")
         return
 
-    target = channel or ctx.channel
-    settings = load_settings()
-    settings[str(ctx.guild.id)] = target.id
-    save_settings(settings)
-    await ctx.send(f"✅ Канал для публичных ролей установлен: {target.mention}")
-
-@bot.command(name="addpubrole")
-async def addpubrole(ctx, *, raw_args: str = None):
-    # 0. Проверка аргументов
-    if not raw_args:
-        await ctx.send("❌ Пример использования:\n`/addpubrole абоба #ffffff -c`\n`/addpubrole крутая рыба -e 🐟 --channel`")
-        return
-
-    # 1. Проверка роли "Права Администратора"
-    admin_role = discord.utils.get(ctx.author.roles, name="Права Администратора")
-    is_server_admin = ctx.author.guild_permissions.administrator
-
-    if not admin_role and not is_server_admin:
-        await ctx.send("❌ У вас нет роли **'Права Администратора'** для создания ролей!")
-        return
-
-    # 2. Разбираем строку аргументов
     tokens = raw_args.split()
     use_channel = False
     reaction_emoji = "✅"
@@ -165,7 +244,7 @@ async def addpubrole(ctx, *, raw_args: str = None):
                 reaction_emoji = tokens[i + 1]
                 i += 2
             else:
-                await ctx.send("❌ Вы указали флаг `-e`, но не указали эмодзи! Пример: `-e 🐟`")
+                await ctx.send("❌ Укажите эмодзи после `-e`!")
                 return
         elif token.startswith("#") or (len(token) == 6 and all(c in "0123456789abcdefABCDEF" for c in token)):
             clean_hex = token.replace("#", "")
@@ -185,14 +264,12 @@ async def addpubrole(ctx, *, raw_args: str = None):
         await ctx.send("❌ Укажите название роли!")
         return
 
-    # Определение целевого канала (grep)
     target_channel = ctx.channel
     if use_channel:
-        target_channel = await resolve_target_channel(ctx)
+        target_channel = await resolve_target_channel_for_guild(ctx.guild, ctx.send, ctx.author.id)
         if not target_channel:
             return
 
-    # 3. Создаем роль на сервере
     try:
         new_role = await ctx.guild.create_role(
             name=role_name, 
@@ -200,13 +277,12 @@ async def addpubrole(ctx, *, raw_args: str = None):
             reason=f"Создано через addpubrole от {ctx.author}"
         )
     except discord.Forbidden:
-        await ctx.send("❌ У бота нет прав управлять ролями или его роль ниже создаваемой!")
+        await ctx.send("❌ У бота нет прав управлять ролями!")
         return
     except Exception as e:
         await ctx.send(f"❌ Ошибка создания роли: `{e}`")
         return
 
-    # 4. Делаем Embed
     embed = discord.Embed(
         title="Reaction Roles",
         description=f"Роль **'{role_name}'** добавлена!\nRole **'{role_name}'** added!\n\nНажмите {reaction_emoji} чтобы получить роль.",
@@ -214,19 +290,14 @@ async def addpubrole(ctx, *, raw_args: str = None):
     )
     embed.set_footer(text=f"ID роли: {new_role.id}")
 
-    # 5. Отправляем в целевой канал и ставим реакцию
     msg = await target_channel.send(embed=embed)
     try:
         await msg.add_reaction(reaction_emoji)
     except discord.HTTPException:
-        await ctx.send(f"⚠️ Не удалось поставить реакцию `{reaction_emoji}`. Установлена ✅.")
         reaction_emoji = "✅"
         await msg.add_reaction(reaction_emoji)
 
-    role_messages[msg.id] = {
-        "role_id": new_role.id,
-        "emoji": reaction_emoji
-    }
+    role_messages[msg.id] = {"role_id": new_role.id, "emoji": reaction_emoji}
 
     if target_channel != ctx.channel:
         await ctx.send(f"✅ Роль **'{role_name}'** создана и отправлена в {target_channel.mention}!")
