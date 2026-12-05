@@ -52,7 +52,7 @@ async def addpubrole(ctx, *, raw_args: str = None):
     tokens = raw_args.split()
     target_channel = ctx.channel
     reaction_emoji = "✅"
-    hex_color = "#3498db" # Дефолтный цвет
+    color_val = discord.Color.blue()
     name_parts = []
 
     i = 0
@@ -73,7 +73,13 @@ async def addpubrole(ctx, *, raw_args: str = None):
                 await ctx.send("❌ Вы указали флаг `-e`, но не указали эмодзи! Пример: `-e 🐟`")
                 return
         elif token.startswith("#") or (len(token) == 6 and all(c in "0123456789abcdefABCDEF" for c in token)):
-            hex_color = token
+            clean_hex = token.replace("#", "")
+            try:
+                val = int(clean_hex, 16)
+                if 0 <= val <= 0xFFFFFF:
+                    color_val = discord.Color(val)
+            except ValueError:
+                pass
             i += 1
         else:
             name_parts.append(token)
@@ -84,14 +90,7 @@ async def addpubrole(ctx, *, raw_args: str = None):
         await ctx.send("❌ Укажите название роли! Пример: `!addpubrole супер рыбко -e 🐟`")
         return
 
-    # 3. Преобразуем HEX в цвет
-    clean_hex = hex_color.replace("#", "")
-    try:
-        color_val = discord.Color(int(clean_hex, 16))
-    except ValueError:
-        color_val = discord.Color.blue()
-
-    # 4. Создаем роль на сервере
+    # 3. Создаем роль на сервере
     try:
         new_role = await ctx.guild.create_role(
             name=role_name, 
@@ -101,8 +100,11 @@ async def addpubrole(ctx, *, raw_args: str = None):
     except discord.Forbidden:
         await ctx.send("❌ У бота нет прав управлять ролями или его роль ниже создаваемой!")
         return
+    except Exception as e:
+        await ctx.send(f"❌ Ошибка при создании роли: `{e}`")
+        return
 
-    # 5. Делаем Embed
+    # 4. Делаем Embed
     embed = discord.Embed(
         title="Reaction Roles",
         description=f"Роль **'{role_name}'** добавлена!\nRole **'{role_name}'** added!\n\nНажмите {reaction_emoji} чтобы получить роль.",
@@ -110,7 +112,7 @@ async def addpubrole(ctx, *, raw_args: str = None):
     )
     embed.set_footer(text=f"ID роли: {new_role.id}")
 
-    # 6. Отправляем в целевой канал и ставим реакцию
+    # 5. Отправляем в целевой канал и ставим реакцию
     msg = await target_channel.send(embed=embed)
     try:
         await msg.add_reaction(reaction_emoji)
