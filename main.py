@@ -28,7 +28,15 @@ intents.message_content = True
 intents.reactions = True
 intents.guilds = True
 
-bot = commands.Bot(command_prefix=["!", "/"], intents=intents)
+class MyBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents)
+
+    async def setup_hook(self):
+        # Регистрация слэш команд при старте
+        pass
+
+bot = MyBot()
 
 SETTINGS_FILE = "channel_settings.json"
 
@@ -53,26 +61,28 @@ role_messages = {}
 
 @bot.event
 async def on_ready():
-    # Мгновенная синхронизация для всех серверов, где находится бот
-    for guild in bot.guilds:
-        try:
-            bot.tree.copy_global_to(guild=guild)
-            await bot.tree.sync(guild=guild)
-            print(f"Слэш-команды успешно синхронизированы для сервера: {guild.name}")
-        except Exception as e:
-            print(f"Ошибка синхронизации для {guild.name}: {e}")
-
-    try:
-        await bot.tree.sync()
-    except Exception:
-        pass
-
     print(f"Бот успешно запущен как {bot.user}")
 
 def check_member_admin(member: discord.Member) -> bool:
     admin_role = discord.utils.get(member.roles, name="Права Администратора")
     is_server_admin = member.guild_permissions.administrator
     return bool(admin_role or is_server_admin)
+
+# ==================== КОМАНДА ДЛЯ РУЧНОЙ СИНХРОНИЗАЦИИ ====================
+@bot.command(name="sync")
+async def sync_commands(ctx):
+    """Синхронизирует слэш-команды прямо на текущий сервер мгновенно"""
+    if not check_member_admin(ctx.author):
+        await ctx.send("❌ У вас нет прав Администратора!")
+        return
+
+    msg = await ctx.send("⏳ Синхронизирую слэш-команды с сервером...")
+    try:
+        bot.tree.copy_global_to(guild=ctx.guild)
+        synced = await bot.tree.sync(guild=ctx.guild)
+        await msg.edit(content=f"✅ Успешно синхронизировано {len(synced)} слэш-команд для этого сервера! Перезайди в канал или нажми `/`.")
+    except Exception as e:
+        await msg.edit(content=f"❌ Ошибка синхронизации: `{e}`")
 
 async def resolve_target_channel_for_guild(guild: discord.Guild, sender_send_fn, author_id: int):
     guild_id = str(guild.id)
@@ -215,7 +225,7 @@ async def slash_setpubchannel(interaction: discord.Interaction, channel: discord
     save_settings(settings)
     await interaction.response.send_message(f"✅ Канал для публичных ролей установлен: {channel.mention}")
 
-# ==================== ОБЫЧНЫЕ ТЕКСТОВЫЕ КОМАНДЫ (! ИЛИ /) ====================
+# ==================== ОБЫЧНЫЕ ТЕКСТОВЫЕ КОМАНДЫ (!) ====================
 
 @bot.command(name="addpubrole")
 async def text_addpubrole(ctx, *, raw_args: str = None):
