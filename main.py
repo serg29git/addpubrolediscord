@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-# 1. Сервер-заглушка для стабильности хостинга
+# --- HTTP сервер для поддержания работы на бесплатных хостингах ---
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -22,126 +22,257 @@ def run_http_server():
 
 threading.Thread(target=run_http_server, daemon=True).start()
 
-# 2. Настройка бота
+# --- Настройки бота ---
 intents = discord.Intents.default()
 intents.message_content = True
 intents.reactions = True
 intents.guilds = True
 
-class MyBot(commands.Bot):
-    def __init__(self):
-        super().__init__(command_prefix="!", intents=intents)
-
-    async def setup_hook(self):
-        # Регистрация слэш команд при старте
-        pass
-
-bot = MyBot()
+bot = commands.Bot(command_prefix="!", intents=intents)
 
 SETTINGS_FILE = "channel_settings.json"
+DATA_FILE = "multilang_data.json"
 
-def load_settings():
-    if os.path.exists(SETTINGS_FILE):
+def load_json(filename):
+    if os.path.exists(filename):
         try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            with open(filename, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return {}
     return {}
 
-def save_settings(settings):
+def save_json(filename, data):
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
+        with open(filename, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"Ошибка сохранения настроек: {e}")
+        print(f"Ошибка сохранения {filename}: {e}")
 
-# Хранилище связок: {id_сообщения: {"role_id": int, "emoji": str}}
+multilang_data = load_json(DATA_FILE)
 role_messages = {}
-
-@bot.event
-async def on_ready():
-    print(f"Бот успешно запущен как {bot.user}")
 
 def check_member_admin(member: discord.Member) -> bool:
     admin_role = discord.utils.get(member.roles, name="Права Администратора")
     is_server_admin = member.guild_permissions.administrator
     return bool(admin_role or is_server_admin)
 
-# ==================== КОМАНДА ДЛЯ РУЧНОЙ СИНХРОНИЗАЦИИ ====================
+@bot.event
+async def on_ready():
+    print(f"Бот успешно запущен как {bot.user}")
+
 @bot.command(name="sync")
 async def sync_commands(ctx):
-    """Синхронизирует слэш-команды прямо на текущий сервер мгновенно"""
     if not check_member_admin(ctx.author):
         await ctx.send("❌ У вас нет прав Администратора!")
         return
 
-    msg = await ctx.send("⏳ Синхронизирую слэш-команды с сервером...")
+    msg = await ctx.send("⏳ Синхронизирую команды с сервером...")
     try:
         bot.tree.copy_global_to(guild=ctx.guild)
         synced = await bot.tree.sync(guild=ctx.guild)
-        await msg.edit(content=f"✅ Успешно синхронизировано {len(synced)} слэш-команд для этого сервера! Перезайди в канал или нажми `/`.")
+        await msg.edit(content=f"✅ Успешно синхронизировано {len(synced)} слэш-команд!")
     except Exception as e:
         await msg.edit(content=f"❌ Ошибка синхронизации: `{e}`")
 
-async def resolve_target_channel_for_guild(guild: discord.Guild, sender_send_fn, author_id: int):
-    guild_id = str(guild.id)
-    settings = load_settings()
+# --- UI Пикер для /multilangsetup ---
+class MultiLangSetupView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.target_channel = None
+        self.ru_channels = []
+        self.en_channels = []
 
-    saved_ch_id = settings.get(guild_id)
-    if saved_ch_id:
-        ch = guild.get_channel(saved_ch_id)
-        if ch:
-            return ch
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder="1. Выберите канал для сообщения с пикером",
+        channel_types=[discord.ChannelType.text],
+        min_values=1,
+        max_values=1
+    )
+    async def select_target(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        self.target_channel = select.values[0]
+        await interaction.response.defer()
 
-    pattern = re.compile(r"публичн.*рол", re.IGNORECASE)
-    matching_channels = [
-        ch for ch in guild.text_channels
-        if pattern.search(ch.name)
-    ]
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder="2. Выберите каналы для РУССКИХ (можно несколько)",
+        channel_types=[discord.ChannelType.text],
+        min_values=1,
+        max_values=25
+    )
+    async def select_ru(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        self.ru_channels = select.values
+        await interaction.response.defer()
 
-    if not matching_channels:
-        await sender_send_fn("❌ Канал со словами `публичные роли` в названии не найден! Создайте его.")
-        return None
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder="3. Выберите каналы для АНГЛИЙСКИХ (можно несколько)",
+        channel_types=[discord.ChannelType.text],
+        min_values=1,
+        max_values=25
+    )
+    async def select_en(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        self.en_channels = select.values
+        await interaction.response.defer()
 
-    if len(matching_channels) == 1:
-        chosen = matching_channels[0]
-        settings[guild_id] = chosen.id
-        save_settings(settings)
-        return chosen
+    @discord.ui.button(label="Завершить и применить настройки", style=discord.ButtonStyle.success, emoji="✅")
+    async def finish_setup(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.target_channel or not self.ru_channels or not self.en_channels:
+            await interaction.response.send_message(
+                "❌ Пожалуйста, выберите каналы во ВСЕХ трёх пунктах перед подтверждением!",
+                ephemeral=True
+            )
+            return
 
-    number_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"]
-    candidates = matching_channels[:len(number_emojis)]
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
 
-    lines = ["🔍 Найдено несколько похожих каналов. Выберите нужный:"]
-    for idx, ch in enumerate(candidates):
-        lines.append(f"{number_emojis[idx]} — {ch.mention} (`#{ch.name}`)")
+        ru_role_name = "russian channels / русские каналы"
+        en_role_name = "english channels / английские каналы"
 
-    prompt_msg = await sender_send_fn("\n".join(lines))
-    for idx in range(len(candidates)):
-        await prompt_msg.add_reaction(number_emojis[idx])
+        ru_role = discord.utils.get(guild.roles, name=ru_role_name)
+        if not ru_role:
+            try:
+                ru_role = await guild.create_role(name=ru_role_name, color=discord.Color.blue(), reason="Мульти-язык онбординг")
+            except discord.Forbidden:
+                await interaction.followup.send("❌ У бота нет прав управлять ролями!", ephemeral=True)
+                return
 
-    def check(reaction, user):
-        return (
-            user.id == author_id
-            and reaction.message.id == prompt_msg.id
-            and str(reaction.emoji) in number_emojis[:len(candidates)]
+        en_role = discord.utils.get(guild.roles, name=en_role_name)
+        if not en_role:
+            try:
+                en_role = await guild.create_role(name=en_role_name, color=discord.Color.red(), reason="Мульти-язык онбординг")
+            except discord.Forbidden:
+                await interaction.followup.send("❌ У бота нет прав управлять ролями!", ephemeral=True)
+                return
+
+        # Настраиваем доступы к каналам
+        try:
+            for ch in self.ru_channels:
+                await ch.set_permissions(guild.default_role, view_channel=False)
+                await ch.set_permissions(ru_role, view_channel=True)
+
+            for ch in self.en_channels:
+                await ch.set_permissions(guild.default_role, view_channel=False)
+                await ch.set_permissions(en_role, view_channel=True)
+        except discord.Forbidden:
+            await interaction.followup.send("⚠️ Роли созданы, но у бота не хватило прав изменить видимость каналов! Поднимите роль бота выше в списке ролей.", ephemeral=True)
+
+        embed = discord.Embed(
+            title="🌐 Выбор языка / Language Selection",
+            description=(
+                "**Каналы с какими языками вы хотите видеть?**\n"
+                "🇷🇺 — Нажмите, чтобы открыть русские каналы.\n\n"
+                "**Which language channels do you want to see?**\n"
+                "🇬🇧 — React to get access to English channels."
+            ),
+            color=discord.Color.gold()
+        )
+        msg = await self.target_channel.send(embed=embed)
+        await msg.add_reaction("🇷🇺")
+        await msg.add_reaction("🇬🇧")
+
+        multilang_data[str(msg.id)] = {
+            "ru_role_id": ru_role.id,
+            "en_role_id": en_role.id
+        }
+        save_json(DATA_FILE, multilang_data)
+
+        for child in self.children:
+            child.disabled = True
+        await interaction.edit_original_response(
+            content=f"🎉 **Все готово!**\n- Сообщение отправлено в {self.target_channel.mention}\n- Роли `{ru_role_name}` и `{en_role_name}` созданы и настроены!",
+            view=self
         )
 
-    try:
-        reaction, _ = await bot.wait_for("reaction_add", timeout=30.0, check=check)
-        chosen_idx = number_emojis.index(str(reaction.emoji))
-        chosen = candidates[chosen_idx]
-        settings[guild_id] = chosen.id
-        save_settings(settings)
-        await sender_send_fn(f"✅ Выбран и сохранён канал: {chosen.mention}")
-        return chosen
-    except asyncio.TimeoutError:
-        await sender_send_fn("⏱ Время выбора канала истекло. Повторите команду.")
-        return None
+@bot.tree.command(name="multilangsetup", description="Мастер быстрой настройки каналов по языкам с реакциями")
+async def slash_multilangsetup(interaction: discord.Interaction):
+    if not check_member_admin(interaction.user):
+        await interaction.response.send_message("❌ У вас нет роли 'Права Администратора'!", ephemeral=True)
+        return
 
-# ==================== SLASH КОМАНДЫ (/) ====================
+    embed = discord.Embed(
+        title="🛠 Настройка языковых каналов",
+        description=(
+            "1. Выберите канал, куда бот отправит сообщение с пикером.\n"
+            "2. Выберите все русские каналы.\n"
+            "3. Выберите все английские каналы.\n"
+            "4. Нажмите зелёную кнопку для применения."
+        ),
+        color=discord.Color.blue()
+    )
+    await interaction.response.send_message(embed=embed, view=MultiLangSetupView(), ephemeral=True)
 
+# --- Обработка реакций ---
+@bot.event
+async def on_raw_reaction_add(payload):
+    if payload.user_id == bot.user.id:
+        return
+
+    msg_id = str(payload.message_id)
+
+    if msg_id in multilang_data:
+        guild = bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+        member = guild.get_member(payload.user_id)
+        if not member:
+            return
+
+        emoji_str = str(payload.emoji)
+        if emoji_str == "🇷🇺":
+            role = guild.get_role(multilang_data[msg_id]["ru_role_id"])
+            if role:
+                await member.add_roles(role)
+        elif emoji_str == "🇬🇧":
+            role = guild.get_role(multilang_data[msg_id]["en_role_id"])
+            if role:
+                await member.add_roles(role)
+        return
+
+    if payload.message_id in role_messages:
+        data = role_messages[payload.message_id]
+        if str(payload.emoji) == data["emoji"]:
+            guild = bot.get_guild(payload.guild_id)
+            role = guild.get_role(data["role_id"])
+            member = guild.get_member(payload.user_id)
+            if role and member:
+                await member.add_roles(role)
+
+@bot.event
+async def on_raw_reaction_remove(payload):
+    msg_id = str(payload.message_id)
+
+    if msg_id in multilang_data:
+        guild = bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+        member = guild.get_member(payload.user_id)
+        if not member:
+            return
+
+        emoji_str = str(payload.emoji)
+        if emoji_str == "🇷🇺":
+            role = guild.get_role(multilang_data[msg_id]["ru_role_id"])
+            if role:
+                await member.remove_roles(role)
+        elif emoji_str == "🇬🇧":
+            role = guild.get_role(multilang_data[msg_id]["en_role_id"])
+            if role:
+                await member.remove_roles(role)
+        return
+
+    if payload.message_id in role_messages:
+        data = role_messages[payload.message_id]
+        if str(payload.emoji) == data["emoji"]:
+            guild = bot.get_guild(payload.guild_id)
+            role = guild.get_role(data["role_id"])
+            member = guild.get_member(payload.user_id)
+            if role and member:
+                await member.remove_roles(role)
+
+# --- Старые команды addpubrole ---
 @bot.tree.command(name="addpubrole", description="Создать публичную роль по реакции")
 @app_commands.describe(
     role_name="Название создаваемой роли",
@@ -157,7 +288,7 @@ async def slash_addpubrole(
     to_pub_channel: bool = False
 ):
     if not check_member_admin(interaction.user):
-        await interaction.response.send_message("❌ У вас нет роли **'Права Администратора'**!", ephemeral=True)
+        await interaction.response.send_message("❌ У вас нет роли 'Права Администратора'!", ephemeral=True)
         return
 
     await interaction.response.defer()
@@ -176,10 +307,10 @@ async def slash_addpubrole(
             reason=f"Создано через /addpubrole от {interaction.user}"
         )
     except discord.Forbidden:
-        await interaction.followup.send("❌ У бота нет прав управлять ролями!")
+        await interaction.followup.send("❌ У бота нет прав управлять ролями!", ephemeral=True)
         return
     except Exception as e:
-        await interaction.followup.send(f"❌ Ошибка создания роли: `{e}`")
+        await interaction.followup.send(f"❌ Ошибка: `{e}`", ephemeral=True)
         return
 
     target_channel = interaction.channel
@@ -213,128 +344,25 @@ async def slash_addpubrole(
     else:
         await interaction.followup.send(f"✅ Роль **'{role_name}'** создана!")
 
-@bot.tree.command(name="setpubchannel", description="Привязать конкретный канал для публичных ролей")
-@app_commands.describe(channel="Выберите канал для публичных ролей")
-async def slash_setpubchannel(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not check_member_admin(interaction.user):
-        await interaction.response.send_message("❌ У вас нет роли **'Права Администратора'**!", ephemeral=True)
-        return
+async def resolve_target_channel_for_guild(guild: discord.Guild, sender_send_fn, author_id: int):
+    settings = load_json(SETTINGS_FILE)
+    saved_ch_id = settings.get(str(guild.id))
+    if saved_ch_id:
+        ch = guild.get_channel(saved_ch_id)
+        if ch:
+            return ch
 
-    settings = load_settings()
-    settings[str(interaction.guild_id)] = channel.id
-    save_settings(settings)
-    await interaction.response.send_message(f"✅ Канал для публичных ролей установлен: {channel.mention}")
+    pattern = re.compile(r"публичн.*рол", re.IGNORECASE)
+    matching_channels = [ch for ch in guild.text_channels if pattern.search(ch.name)]
 
-# ==================== ОБЫЧНЫЕ ТЕКСТОВЫЕ КОМАНДЫ (!) ====================
+    if not matching_channels:
+        await sender_send_fn("❌ Канал со словами `публичные роли` в названии не найден!")
+        return None
 
-@bot.command(name="addpubrole")
-async def text_addpubrole(ctx, *, raw_args: str = None):
-    if not raw_args:
-        await ctx.send("❌ Пример:\n`!addpubrole рыба #00ff00 -e 🐟 -c`")
-        return
-
-    if not check_member_admin(ctx.author):
-        await ctx.send("❌ У вас нет роли **'Права Администратора'**!")
-        return
-
-    tokens = raw_args.split()
-    use_channel = False
-    reaction_emoji = "✅"
-    color_val = discord.Color.blue()
-    name_parts = []
-
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        if token in ["-c", "--channel"]:
-            use_channel = True
-            i += 1
-        elif token in ["-e", "--emoji"]:
-            if i + 1 < len(tokens):
-                reaction_emoji = tokens[i + 1]
-                i += 2
-            else:
-                await ctx.send("❌ Укажите эмодзи после `-e`!")
-                return
-        elif token.startswith("#") or (len(token) == 6 and all(c in "0123456789abcdefABCDEF" for c in token)):
-            clean_hex = token.replace("#", "")
-            try:
-                val = int(clean_hex, 16)
-                if 0 <= val <= 0xFFFFFF:
-                    color_val = discord.Color(val)
-            except ValueError:
-                pass
-            i += 1
-        else:
-            name_parts.append(token)
-            i += 1
-
-    role_name = " ".join(name_parts).strip()
-    if not role_name:
-        await ctx.send("❌ Укажите название роли!")
-        return
-
-    target_channel = ctx.channel
-    if use_channel:
-        target_channel = await resolve_target_channel_for_guild(ctx.guild, ctx.send, ctx.author.id)
-        if not target_channel:
-            return
-
-    try:
-        new_role = await ctx.guild.create_role(
-            name=role_name, 
-            color=color_val, 
-            reason=f"Создано через addpubrole от {ctx.author}"
-        )
-    except discord.Forbidden:
-        await ctx.send("❌ У бота нет прав управлять ролями!")
-        return
-    except Exception as e:
-        await ctx.send(f"❌ Ошибка создания роли: `{e}`")
-        return
-
-    embed = discord.Embed(
-        title="Reaction Roles",
-        description=f"Роль **'{role_name}'** добавлена!\nRole **'{role_name}'** added!\n\nНажмите {reaction_emoji} чтобы получить роль.",
-        color=color_val
-    )
-    embed.set_footer(text=f"ID роли: {new_role.id}")
-
-    msg = await target_channel.send(embed=embed)
-    try:
-        await msg.add_reaction(reaction_emoji)
-    except discord.HTTPException:
-        reaction_emoji = "✅"
-        await msg.add_reaction(reaction_emoji)
-
-    role_messages[msg.id] = {"role_id": new_role.id, "emoji": reaction_emoji}
-
-    if target_channel != ctx.channel:
-        await ctx.send(f"✅ Роль **'{role_name}'** создана и отправлена в {target_channel.mention}!")
-
-@bot.event
-async def on_raw_reaction_add(payload):
-    if payload.user_id == bot.user.id:
-        return
-    if payload.message_id in role_messages:
-        data = role_messages[payload.message_id]
-        if str(payload.emoji) == data["emoji"]:
-            guild = bot.get_guild(payload.guild_id)
-            role = guild.get_role(data["role_id"])
-            member = guild.get_member(payload.user_id)
-            if role and member:
-                await member.add_roles(role)
-
-@bot.event
-async def on_raw_reaction_remove(payload):
-    if payload.message_id in role_messages:
-        data = role_messages[payload.message_id]
-        if str(payload.emoji) == data["emoji"]:
-            guild = bot.get_guild(payload.guild_id)
-            role = guild.get_role(data["role_id"])
-            member = guild.get_member(payload.user_id)
-            if role and member:
-                await member.remove_roles(role)
+    chosen = matching_channels[0]
+    settings[str(guild.id)] = chosen.id
+    save_json(SETTINGS_FILE, settings)
+    return chosen
 
 token = os.environ.get("DISCORD_TOKEN")
 if token:
