@@ -108,10 +108,12 @@ async def text_sync(ctx):
     except Exception as e:
         await msg.edit(content=f"❌ Ошибка синхронизации: `{e}`")
 
-# --- Интерактивный UI-интерфейс /multilangsetup на ChannelSelect с голосовыми каналами ---
+# --- Интерактивный UI-интерфейс /multilangsetup без лимитов каналов ---
 class MultiLangSetupView(discord.ui.View):
-    def __init__(self, current_channel: discord.TextChannel):
-        super().__init__(timeout=300)
+    def __init__(self, admin: discord.Member, current_channel: discord.TextChannel, notice_msg: discord.Message = None):
+        super().__init__(timeout=600)
+        self.admin = admin
+        self.notice_msg = notice_msg
         self.target_channel = current_channel
         self.ru_channels = []
         self.en_channels = []
@@ -122,7 +124,7 @@ class MultiLangSetupView(discord.ui.View):
             discord.ChannelType.voice
         ]
 
-        # 1. Селектор канала для пикера (только текстовые каналы)
+        # 1. Селектор канала для пикера
         self.target_select = discord.ui.ChannelSelect(
             placeholder=f"📍 Куда отправить (по умолчанию: #{current_channel.name})",
             channel_types=[discord.ChannelType.text],
@@ -133,9 +135,9 @@ class MultiLangSetupView(discord.ui.View):
         self.target_select.callback = self.target_select_callback
         self.add_item(self.target_select)
 
-        # 2. Селектор каналов для русских (текстовые + голосовые каналы)
+        # 2. Селектор каналов для русских (накопительный)
         self.ru_select = discord.ui.ChannelSelect(
-            placeholder="🇷🇺 Выберите РУССКИЕ каналы (текстовые и голосовые)",
+            placeholder="🇷🇺 Добавить РУССКИЕ каналы (можно выбирать пачками)",
             channel_types=allowed_types,
             min_values=1,
             max_values=25,
@@ -144,9 +146,9 @@ class MultiLangSetupView(discord.ui.View):
         self.ru_select.callback = self.ru_select_callback
         self.add_item(self.ru_select)
 
-        # 3. Селектор каналов для английских (текстовые + голосовые каналы)
+        # 3. Селектор каналов для английских (накопительный)
         self.en_select = discord.ui.ChannelSelect(
-            placeholder="🇬🇧 Выберите АНГЛИЙСКИЕ каналы (текстовые и голосовые)",
+            placeholder="🇬🇧 Добавить АНГЛИЙСКИЕ каналы (можно выбирать пачками)",
             channel_types=allowed_types,
             min_values=1,
             max_values=25,
@@ -155,7 +157,7 @@ class MultiLangSetupView(discord.ui.View):
         self.en_select.callback = self.en_select_callback
         self.add_item(self.en_select)
 
-        # 4. Кнопка переключения удаления старого сообщения
+        # 4. Переключатель удаления старого сообщения
         self.toggle_delete_btn = discord.ui.Button(
             label="Удалять старое: ДА",
             style=discord.ButtonStyle.secondary,
@@ -165,28 +167,60 @@ class MultiLangSetupView(discord.ui.View):
         self.toggle_delete_btn.callback = self.toggle_delete_callback
         self.add_item(self.toggle_delete_btn)
 
+        # Кнопка сброса выбранных каналов
+        self.reset_btn = discord.ui.Button(
+            label="Сбросить выбор",
+            style=discord.ButtonStyle.danger,
+            emoji="🔄",
+            row=3
+        )
+        self.reset_btn.callback = self.reset_callback
+        self.add_item(self.reset_btn)
+
         # 5. Кнопка подтверждения и применения
         self.finish_btn = discord.ui.Button(
             label="Применить и создать пикер",
             style=discord.ButtonStyle.success,
             emoji="✅",
-            row=3
+            row=4
         )
         self.finish_btn.callback = self.finish_callback
         self.add_item(self.finish_btn)
 
+    def get_summary_embed(self):
+        ru_text = ", ".join([ch.mention for ch in self.ru_channels]) if self.ru_channels else "*пока не выбрано*"
+        en_text = ", ".join([ch.mention for ch in self.en_channels]) if self.en_channels else "*пока не выбрано*"
+        
+        embed = discord.Embed(
+            title="🛠 Настройка языковых каналов (без лимитов)",
+            description=(
+                f"**📍 Канал отправки:** {self.target_channel.mention}\n"
+                f"**🗑 Удалять старое:** {'Да' if self.delete_old else 'Нет'}\n\n"
+                f"**🇷🇺 Русские каналы ({len(self.ru_channels)}):**\n{ru_text}\n\n"
+                f"**🇬🇧 Английские каналы ({len(self.en_channels)}):**\n{en_text}\n\n"
+                "💡 *Подсказка: Каналы можно выбирать несколько раз подряд — они суммируются без лимита в 25 каналов!*"
+            ),
+            color=discord.Color.blue()
+        )
+        return embed
+
     async def target_select_callback(self, interaction: discord.Interaction):
-        selected_ch = self.target_select.values[0]
-        self.target_channel = selected_ch
-        await interaction.response.defer()
+        self.target_channel = self.target_select.values[0]
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def ru_select_callback(self, interaction: discord.Interaction):
-        self.ru_channels = self.ru_select.values
-        await interaction.response.defer()
+        # Накопительное добавление без дубликатов
+        for ch in self.ru_select.values:
+            if ch not in self.ru_channels:
+                self.ru_channels.append(ch)
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def en_select_callback(self, interaction: discord.Interaction):
-        self.en_channels = self.en_select.values
-        await interaction.response.defer()
+        # Накопительное добавление без дубликатов
+        for ch in self.en_select.values:
+            if ch not in self.en_channels:
+                self.en_channels.append(ch)
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def toggle_delete_callback(self, interaction: discord.Interaction):
         self.delete_old = not self.delete_old
@@ -196,7 +230,12 @@ class MultiLangSetupView(discord.ui.View):
         else:
             self.toggle_delete_btn.label = "Удалять старое: НЕТ"
             self.toggle_delete_btn.style = discord.ButtonStyle.danger
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
+
+    async def reset_callback(self, interaction: discord.Interaction):
+        self.ru_channels.clear()
+        self.en_channels.clear()
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def finish_callback(self, interaction: discord.Interaction):
         if not self.ru_channels or not self.en_channels:
@@ -245,7 +284,7 @@ class MultiLangSetupView(discord.ui.View):
                 await interaction.followup.send("❌ У бота нет прав управлять ролями!", ephemeral=True)
                 return
 
-        # Настраиваем права каналов (поддерживаем и текстовые, и голосовые)
+        # Настраиваем права каналов (текстовые + голосовые)
         try:
             for ch in self.ru_channels:
                 await ch.set_permissions(guild.default_role, view_channel=False, connect=False)
@@ -284,6 +323,13 @@ class MultiLangSetupView(discord.ui.View):
         }
         save_json(DATA_FILE, multilang_data)
 
+        # Обновляем публичную плашку для всех
+        if self.notice_msg:
+            try:
+                await self.notice_msg.edit(content=f"✨ {self.admin.mention} завершил(а) настройку каналов для разных языков!")
+            except Exception:
+                pass
+
         # Отключаем элементы меню
         for child in self.children:
             child.disabled = True
@@ -299,6 +345,7 @@ class MultiLangSetupView(discord.ui.View):
                 f"- Английские каналы ({len(self.en_channels)}): {en_mentions}\n"
                 f"- Старое сообщение удалено: {'Да' if self.delete_old else 'Нет'}"
             ),
+            embed=None,
             view=self
         )
 
@@ -308,19 +355,17 @@ async def slash_multilangsetup(interaction: discord.Interaction):
         await interaction.response.send_message("❌ У вас нет роли 'Права Администратора'!", ephemeral=True)
         return
 
-    view = MultiLangSetupView(interaction.channel)
-    embed = discord.Embed(
-        title="🛠 Настройка языковых каналов",
-        description=(
-            "1. **Куда отправить:** по умолчанию текущий канал, либо выберите другой.\n"
-            "2. **Русские каналы:** выберите текстовые и голосовые каналы для ру-сообщества.\n"
-            "3. **Английские каналы:** выберите текстовые и голосовые каналы для англ-сообщества.\n"
-            "4. **Удаление:** кнопкой можно включить или выключить авто-удаление старого пикера.\n"
-            "5. Нажмите зелёную кнопку **'Применить'**."
-        ),
-        color=discord.Color.blue()
-    )
-    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    # Публичная плашка в канале, видимая всем участникам
+    notice_msg = None
+    try:
+        notice_msg = await interaction.channel.send(
+            f"⚙️ {interaction.user.mention} настраивает каналы для разных языков..."
+        )
+    except Exception:
+        pass
+
+    view = MultiLangSetupView(interaction.user, interaction.channel, notice_msg)
+    await interaction.response.send_message(embed=view.get_summary_embed(), view=view, ephemeral=True)
 
 # --- Обработка реакций ---
 @bot.event
