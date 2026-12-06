@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import asyncio
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -108,137 +109,239 @@ async def text_sync(ctx):
     except Exception as e:
         await msg.edit(content=f"❌ Ошибка синхронизации: `{e}`")
 
-# --- Интерактивный UI-интерфейс /multilangsetup без лимитов каналов ---
+# --- UI Мастер настройки с постраничным пикером по 15 каналов ---
+CHANNELS_PER_PAGE = 15
+
 class MultiLangSetupView(discord.ui.View):
-    def __init__(self, admin: discord.Member, current_channel: discord.TextChannel, notice_msg: discord.Message = None):
+    def __init__(self, admin: discord.Member, guild: discord.Guild, current_channel: discord.TextChannel, notice_msg: discord.Message = None):
         super().__init__(timeout=600)
         self.admin = admin
+        self.guild = guild
         self.notice_msg = notice_msg
         self.target_channel = current_channel
-        self.ru_channels = []
-        self.en_channels = []
         self.delete_old = True
 
-        allowed_types = [
-            discord.ChannelType.text,
-            discord.ChannelType.voice
-        ]
+        # Списки ID выбранных каналов
+        self.ru_channel_ids = set()
+        self.en_channel_ids = set()
 
-        # 1. Селектор канала для пикера
-        self.target_select = discord.ui.ChannelSelect(
-            placeholder=f"📍 Куда отправить (по умолчанию: #{current_channel.name})",
+        # Текущий режим выбора ('RU' или 'EN')
+        self.current_mode = "RU"
+        self.current_page = 0
+        self.version = 0
+
+        # Собираем все текстовые и голосовые каналы сервера
+        self.all_channels = [
+            ch for ch in guild.channels 
+            if isinstance(ch, (discord.TextChannel, discord.VoiceChannel))
+        ]
+        # Сортируем по позиции на сервере
+        self.all_channels.sort(key=lambda c: c.position)
+
+        self.max_pages = max(1, math.ceil(len(self.all_channels) / CHANNELS_PER_PAGE))
+        self.rebuild_components()
+
+    def rebuild_components(self):
+        self.clear_items()
+        self.version += 1
+
+        # 1. Селектор канала отправки (только текстовые)
+        target_select = discord.ui.ChannelSelect(
+            custom_id=f"target_sel_{self.version}",
+            placeholder=f"📍 Отправить пикер в: #{self.target_channel.name}",
             channel_types=[discord.ChannelType.text],
             min_values=1,
             max_values=1,
             row=0
         )
-        self.target_select.callback = self.target_select_callback
-        self.add_item(self.target_select)
+        target_select.callback = self.target_select_callback
+        self.add_item(target_select)
 
-        # 2. Селектор каналов для русских (накопительный)
-        self.ru_select = discord.ui.ChannelSelect(
-            placeholder="🇷🇺 Добавить РУССКИЕ каналы (можно выбирать пачками)",
-            channel_types=allowed_types,
-            min_values=1,
-            max_values=25,
-            row=1
-        )
-        self.ru_select.callback = self.ru_select_callback
-        self.add_item(self.ru_select)
+        # 2. Выпадающий список ровно на 15 каналов с текущей страницы
+        start_idx = self.current_page * CHANNELS_PER_PAGE
+        end_idx = start_idx + CHANNELS_PER_PAGE
+        page_channels = self.all_channels[start_idx:end_idx]
 
-        # 3. Селектор каналов для английских (накопительный)
-        self.en_select = discord.ui.ChannelSelect(
-            placeholder="🇬🇧 Добавить АНГЛИЙСКИЕ каналы (можно выбирать пачками)",
-            channel_types=allowed_types,
-            min_values=1,
-            max_values=25,
+        active_set = self.ru_channel_ids if self.current_mode == "RU" else self.en_channel_ids
+        flag = "🇷🇺" if self.current_mode == "RU" else "🇬🇧"
+        mode_name = "РУССКИЕ" if self.current_mode == "RU" else "АНГЛИЙСКИЕ"
+
+        options = []
+        for ch in page_channels:
+            is_selected = ch.id in active_set
+            icon = "🔊" if isinstance(ch, discord.VoiceChannel) else "💬"
+            status = " [ВЫБРАН ✅]" if is_selected else ""
+            desc = f"{'Голосовой' if isinstance(ch, discord.VoiceChannel) else 'Текстовый'} канал{status}"
+            
+            label = f"{ch.name[:90]}"
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    value=str(ch.id),
+                    description=desc[:100],
+                    emoji=icon,
+                    default=is_selected
+                )
+            )
+
+        if options:
+            channel_picker = discord.ui.Select(
+                custom_id=f"picker_{self.current_mode}_{self.current_page}_{self.version}",
+                placeholder=f"{flag} Выберите {mode_name} каналы (Стр. {self.current_page + 1}/{self.max_pages})",
+                min_values=0,
+                max_values=len(options),
+                options=options,
+                row=1
+            )
+            channel_picker.callback = self.channel_picker_callback
+            self.add_item(channel_picker)
+
+        # 3. Кнопки навигации по страницам
+        prev_btn = discord.ui.Button(
+            label="◀️ Назад",
+            style=discord.ButtonStyle.primary,
+            disabled=(self.current_page == 0),
             row=2
         )
-        self.en_select.callback = self.en_select_callback
-        self.add_item(self.en_select)
+        prev_btn.callback = self.prev_page_callback
+        self.add_item(prev_btn)
 
-        # 4. Переключатель удаления старого сообщения
-        self.toggle_delete_btn = discord.ui.Button(
-            label="Удалять старое: ДА",
+        page_btn = discord.ui.Button(
+            label=f"Стр. {self.current_page + 1} / {self.max_pages}",
             style=discord.ButtonStyle.secondary,
+            disabled=True,
+            row=2
+        )
+        self.add_item(page_btn)
+
+        next_btn = discord.ui.Button(
+            label="Вперёд ▶️",
+            style=discord.ButtonStyle.primary,
+            disabled=(self.current_page >= self.max_pages - 1),
+            row=2
+        )
+        next_btn.callback = self.next_page_callback
+        self.add_item(next_btn)
+
+        # Переключатель режима языка (RU / EN)
+        switch_mode_btn = discord.ui.Button(
+            label=f"Режим: {'🇷🇺 Русский' if self.current_mode == 'RU' else '🇬🇧 English'}",
+            style=discord.ButtonStyle.success if self.current_mode == "RU" else discord.ButtonStyle.primary,
+            row=2
+        )
+        switch_mode_btn.callback = self.switch_mode_callback
+        self.add_item(switch_mode_btn)
+
+        # 4. Удаление старого и очистка
+        delete_btn = discord.ui.Button(
+            label="Удалять старое: ДА" if self.delete_old else "Удалять старое: НЕТ",
+            style=discord.ButtonStyle.secondary if self.delete_old else discord.ButtonStyle.danger,
             emoji="🗑️",
             row=3
         )
-        self.toggle_delete_btn.callback = self.toggle_delete_callback
-        self.add_item(self.toggle_delete_btn)
+        delete_btn.callback = self.toggle_delete_callback
+        self.add_item(delete_btn)
 
-        # Кнопка сброса выбранных каналов
-        self.reset_btn = discord.ui.Button(
-            label="Сбросить выбор",
+        reset_btn = discord.ui.Button(
+            label="Очистить выбор",
             style=discord.ButtonStyle.danger,
             emoji="🔄",
             row=3
         )
-        self.reset_btn.callback = self.reset_callback
-        self.add_item(self.reset_btn)
+        reset_btn.callback = self.reset_callback
+        self.add_item(reset_btn)
 
-        # 5. Кнопка подтверждения и применения
-        self.finish_btn = discord.ui.Button(
+        # 5. Кнопка завершения и применения
+        finish_btn = discord.ui.Button(
             label="Применить и создать пикер",
             style=discord.ButtonStyle.success,
             emoji="✅",
             row=4
         )
-        self.finish_btn.callback = self.finish_callback
-        self.add_item(self.finish_btn)
+        finish_btn.callback = self.finish_callback
+        self.add_item(finish_btn)
 
     def get_summary_embed(self):
-        ru_text = ", ".join([ch.mention for ch in self.ru_channels]) if self.ru_channels else "*пока не выбрано*"
-        en_text = ", ".join([ch.mention for ch in self.en_channels]) if self.en_channels else "*пока не выбрано*"
-        
+        ru_mentions = [f"<#{cid}>" for cid in self.ru_channel_ids]
+        en_mentions = [f"<#{cid}>" for cid in self.en_channel_ids]
+
+        ru_str = ", ".join(ru_mentions) if ru_mentions else "*пока не выбрано*"
+        en_str = ", ".join(en_mentions) if en_mentions else "*пока не выбрано*"
+
+        cur_mode_str = "🇷🇺 РУССКИХ" if self.current_mode == "RU" else "🇬🇧 АНГЛИЙСКИХ"
+
         embed = discord.Embed(
-            title="🛠 Настройка языковых каналов (без лимитов)",
+            title="🛠 Настройка языковых каналов (по 15 каналов в окне)",
             description=(
                 f"**📍 Канал отправки:** {self.target_channel.mention}\n"
-                f"**🗑 Удалять старое:** {'Да' if self.delete_old else 'Нет'}\n\n"
-                f"**🇷🇺 Русские каналы ({len(self.ru_channels)}):**\n{ru_text}\n\n"
-                f"**🇬🇧 Английские каналы ({len(self.en_channels)}):**\n{en_text}\n\n"
-                "💡 *Подсказка: Каналы можно выбирать несколько раз подряд — они суммируются без лимита в 25 каналов!*"
+                f"**🗑 Удалять старое сообщение:** {'Да' if self.delete_old else 'Нет'}\n"
+                f"**👉 Сейчас настраиваете:** **{cur_mode_str}** каналы (Стр. {self.current_page + 1}/{self.max_pages})\n\n"
+                f"**🇷🇺 Выбрано русских ({len(self.ru_channel_ids)} шт.):**\n{ru_str}\n\n"
+                f"**🇬🇧 Выбрано английских ({len(self.en_channel_ids)} шт.):**\n{en_str}\n\n"
+                "💡 *Выбирайте каналы в окне, перелистывайте стрелками ◀️ ▶️ и переключайте режим языка кнопкой!*"
             ),
             color=discord.Color.blue()
         )
         return embed
 
     async def target_select_callback(self, interaction: discord.Interaction):
-        self.target_channel = self.target_select.values[0]
+        if interaction.data.get("values"):
+            ch_id = int(interaction.data["values"][0])
+            ch = interaction.guild.get_channel(ch_id)
+            if ch:
+                self.target_channel = ch
+        self.rebuild_components()
         await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
-    async def ru_select_callback(self, interaction: discord.Interaction):
-        # Накопительное добавление без дубликатов
-        for ch in self.ru_select.values:
-            if ch not in self.ru_channels:
-                self.ru_channels.append(ch)
+    async def channel_picker_callback(self, interaction: discord.Interaction):
+        start_idx = self.current_page * CHANNELS_PER_PAGE
+        end_idx = start_idx + CHANNELS_PER_PAGE
+        page_channels = self.all_channels[start_idx:end_idx]
+        page_channel_ids = {c.id for c in page_channels}
+
+        selected_ids = {int(val) for val in interaction.data.get("values", [])}
+        active_set = self.ru_channel_ids if self.current_mode == "RU" else self.en_channel_ids
+
+        # Обновляем состояние каналов текущей страницы
+        for cid in page_channel_ids:
+            if cid in selected_ids:
+                active_set.add(cid)
+            else:
+                active_set.discard(cid)
+
+        self.rebuild_components()
         await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
-    async def en_select_callback(self, interaction: discord.Interaction):
-        # Накопительное добавление без дубликатов
-        for ch in self.en_select.values:
-            if ch not in self.en_channels:
-                self.en_channels.append(ch)
+    async def prev_page_callback(self, interaction: discord.Interaction):
+        if self.current_page > 0:
+            self.current_page -= 1
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
+
+    async def next_page_callback(self, interaction: discord.Interaction):
+        if self.current_page < self.max_pages - 1:
+            self.current_page += 1
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
+
+    async def switch_mode_callback(self, interaction: discord.Interaction):
+        self.current_mode = "EN" if self.current_mode == "RU" else "RU"
+        self.rebuild_components()
         await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def toggle_delete_callback(self, interaction: discord.Interaction):
         self.delete_old = not self.delete_old
-        if self.delete_old:
-            self.toggle_delete_btn.label = "Удалять старое: ДА"
-            self.toggle_delete_btn.style = discord.ButtonStyle.secondary
-        else:
-            self.toggle_delete_btn.label = "Удалять старое: НЕТ"
-            self.toggle_delete_btn.style = discord.ButtonStyle.danger
+        self.rebuild_components()
         await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def reset_callback(self, interaction: discord.Interaction):
-        self.ru_channels.clear()
-        self.en_channels.clear()
+        self.ru_channel_ids.clear()
+        self.en_channel_ids.clear()
+        self.rebuild_components()
         await interaction.response.edit_message(embed=self.get_summary_embed(), view=self)
 
     async def finish_callback(self, interaction: discord.Interaction):
-        if not self.ru_channels or not self.en_channels:
+        if not self.ru_channel_ids or not self.en_channel_ids:
             await interaction.response.send_message(
                 "❌ Пожалуйста, выберите хотя бы один канал для РУССКИХ и один для АНГЛИЙСКИХ!",
                 ephemeral=True
@@ -286,13 +389,17 @@ class MultiLangSetupView(discord.ui.View):
 
         # Настраиваем права каналов (текстовые + голосовые)
         try:
-            for ch in self.ru_channels:
-                await ch.set_permissions(guild.default_role, view_channel=False, connect=False)
-                await ch.set_permissions(ru_role, view_channel=True, connect=True)
+            for cid in self.ru_channel_ids:
+                ch = guild.get_channel(cid)
+                if ch:
+                    await ch.set_permissions(guild.default_role, view_channel=False, connect=False)
+                    await ch.set_permissions(ru_role, view_channel=True, connect=True)
 
-            for ch in self.en_channels:
-                await ch.set_permissions(guild.default_role, view_channel=False, connect=False)
-                await ch.set_permissions(en_role, view_channel=True, connect=True)
+            for cid in self.en_channel_ids:
+                ch = guild.get_channel(cid)
+                if ch:
+                    await ch.set_permissions(guild.default_role, view_channel=False, connect=False)
+                    await ch.set_permissions(en_role, view_channel=True, connect=True)
         except discord.Forbidden:
             await interaction.followup.send(
                 "⚠️ Роли созданы, но у бота не хватило прав скрыть каналы! Поднимите роль бота выше в списке ролей.",
@@ -334,15 +441,15 @@ class MultiLangSetupView(discord.ui.View):
         for child in self.children:
             child.disabled = True
 
-        ru_mentions = ", ".join([ch.mention for ch in self.ru_channels])
-        en_mentions = ", ".join([ch.mention for ch in self.en_channels])
+        ru_mentions = ", ".join([f"<#{cid}>" for cid in self.ru_channel_ids])
+        en_mentions = ", ".join([f"<#{cid}>" for cid in self.en_channel_ids])
 
         await interaction.edit_original_response(
             content=(
                 f"🎉 **Настройка успешно завершена!**\n"
                 f"- Сообщение отправлено в: {self.target_channel.mention}\n"
-                f"- Русские каналы ({len(self.ru_channels)}): {ru_mentions}\n"
-                f"- Английские каналы ({len(self.en_channels)}): {en_mentions}\n"
+                f"- Русские каналы ({len(self.ru_channel_ids)}): {ru_mentions}\n"
+                f"- Английские каналы ({len(self.en_channel_ids)}): {en_mentions}\n"
                 f"- Старое сообщение удалено: {'Да' if self.delete_old else 'Нет'}"
             ),
             embed=None,
@@ -364,7 +471,7 @@ async def slash_multilangsetup(interaction: discord.Interaction):
     except Exception:
         pass
 
-    view = MultiLangSetupView(interaction.user, interaction.channel, notice_msg)
+    view = MultiLangSetupView(interaction.user, interaction.guild, interaction.channel, notice_msg)
     await interaction.response.send_message(embed=view.get_summary_embed(), view=view, ephemeral=True)
 
 # --- Обработка реакций ---
