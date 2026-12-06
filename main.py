@@ -57,7 +57,30 @@ def check_member_admin(member: discord.Member) -> bool:
     is_server_admin = member.guild_permissions.administrator
     return bool(admin_role or is_server_admin)
 
-# --- Фоновая задача: авто-синхронизация команд каждые 2 часа ---
+def parse_channels_from_text(guild: discord.Guild, text: str):
+    found_channels = []
+    # 1. Поиск упоминаний каналов вида <#123456789>
+    mention_ids = re.findall(r"<#(\d+)>", text)
+    for cid in mention_ids:
+        ch = guild.get_channel(int(cid))
+        if ch and ch not in found_channels:
+            found_channels.append(ch)
+
+    # 2. Поиск по отдельным словам (ID или названия каналов)
+    tokens = text.replace(",", " ").split()
+    for token in tokens:
+        clean_token = token.strip().lstrip("#").replace("<#", "").replace(">", "")
+        if clean_token.isdigit():
+            ch = guild.get_channel(int(clean_token))
+            if ch and ch not in found_channels:
+                found_channels.append(ch)
+        else:
+            ch = discord.utils.get(guild.text_channels, name=clean_token)
+            if ch and ch not in found_channels:
+                found_channels.append(ch)
+    return found_channels
+
+# --- Фоновая задача: авто-синхронизация каждые 2 часа ---
 @tasks.loop(hours=2)
 async def auto_sync_commands():
     try:
@@ -79,7 +102,7 @@ async def on_ready():
     if not auto_sync_commands.is_running():
         auto_sync_commands.start()
 
-# --- Слэш-команда /sync ---
+# --- Команды синхронизации ---
 @bot.tree.command(name="sync", description="Синхронизировать слэш-команды на сервере")
 async def slash_sync(interaction: discord.Interaction):
     if not check_member_admin(interaction.user):
@@ -94,7 +117,6 @@ async def slash_sync(interaction: discord.Interaction):
     except Exception as e:
         await interaction.followup.send(f"❌ Ошибка синхронизации: `{e}`", ephemeral=True)
 
-# --- Текстовая команда !sync ---
 @bot.command(name="sync")
 async def text_sync(ctx):
     if not check_member_admin(ctx.author):
@@ -109,100 +131,78 @@ async def text_sync(ctx):
     except Exception as e:
         await msg.edit(content=f"❌ Ошибка синхронизации: `{e}`")
 
-# --- UI Пикер для /multilangsetup ---
-class MultiLangSetupView(discord.ui.View):
-    def __init__(self, current_channel: discord.TextChannel, guild_channels: list):
-        super().__init__(timeout=300)
-        self.current_channel = current_channel
-        self.target_channel = current_channel
-        self.ru_channels = []
-        self.en_channels = []
+# --- Модальное окно мастера настройки /multilangsetup ---
+class MultiLangSetupModal(discord.ui.Modal, title="🛠 Настройка языковых каналов"):
+    target_input = discord.ui.TextInput(
+        label="Канал для пикера (пусто = текущий канал)",
+        placeholder="Оставьте пустым для текущего или укажите #канал",
+        required=False,
+        default=""
+    )
 
-        options = [
-            discord.SelectOption(
-                label=f"Текущий канал (#{current_channel.name})",
-                value="current",
-                description="Отправить сообщение прямо сюда",
-                emoji="📍",
-                default=True
-            )
-        ]
-        
-        for ch in guild_channels:
-            if ch.id != current_channel.id and len(options) < 25:
-                options.append(
-                    discord.SelectOption(
-                        label=f"#{ch.name}"[:100],
-                        value=str(ch.id)
-                    )
-                )
+    ru_input = discord.ui.TextInput(
+        label="Каналы для РУССКИХ (любое количество)",
+        placeholder="Укажите каналы через #: #чат #новости #мемы",
+        style=discord.TextStyle.paragraph,
+        required=True
+    )
 
-        target_select = discord.ui.Select(
-            placeholder="1. Куда отправить пикер (по умолчанию: текущий)",
-            options=options,
-            min_values=1,
-            max_values=1
-        )
-        target_select.callback = self.select_target_callback
-        self.add_item(target_select)
+    en_input = discord.ui.TextInput(
+        label="Каналы для АНГЛИЙСКИХ (любое количество)",
+        placeholder="Укажите каналы через #: #general #news #memes",
+        style=discord.TextStyle.paragraph,
+        required=True
+    )
 
-        ru_select = discord.ui.ChannelSelect(
-            placeholder="2. Выберите каналы для РУССКИХ (можно несколько)",
-            channel_types=[discord.ChannelType.text],
-            min_values=1,
-            max_values=25
-        )
-        ru_select.callback = self.select_ru_callback
-        self.add_item(ru_select)
+    delete_old_input = discord.ui.TextInput(
+        label="Удалять старое сообщение пикера?",
+        placeholder="да / нет (по умолчанию: да)",
+        required=False,
+        default="да"
+    )
 
-        en_select = discord.ui.ChannelSelect(
-            placeholder="3. Выберите каналы для АНГЛИЙСКИХ (можно несколько)",
-            channel_types=[discord.ChannelType.text],
-            min_values=1,
-            max_values=25
-        )
-        en_select.callback = self.select_en_callback
-        self.add_item(en_select)
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
 
-        finish_btn = discord.ui.Button(
-            label="Завершить и применить настройки",
-            style=discord.ButtonStyle.success,
-            emoji="✅"
-        )
-        finish_btn.callback = self.finish_setup_callback
-        self.add_item(finish_btn)
+        # 1. Определяем целевой канал
+        target_text = self.target_input.value.strip()
+        target_channel = interaction.channel
+        if target_text and target_text.lower() not in ["current", "текущий"]:
+            parsed = parse_channels_from_text(guild, target_text)
+            if parsed:
+                target_channel = parsed[0]
 
-    async def select_target_callback(self, interaction: discord.Interaction):
-        val = interaction.data["values"][0]
-        if val == "current":
-            self.target_channel = self.current_channel
-        else:
-            ch = interaction.guild.get_channel(int(val))
-            if ch:
-                self.target_channel = ch
-        await interaction.response.defer()
+        # 2. Находим русские и английские каналы
+        ru_channels = parse_channels_from_text(guild, self.ru_input.value)
+        en_channels = parse_channels_from_text(guild, self.en_input.value)
 
-    async def select_ru_callback(self, interaction: discord.Interaction):
-        selected_ids = interaction.data["values"]
-        self.ru_channels = [interaction.guild.get_channel(int(cid)) for cid in selected_ids if interaction.guild.get_channel(int(cid))]
-        await interaction.response.defer()
-
-    async def select_en_callback(self, interaction: discord.Interaction):
-        selected_ids = interaction.data["values"]
-        self.en_channels = [interaction.guild.get_channel(int(cid)) for cid in selected_ids if interaction.guild.get_channel(int(cid))]
-        await interaction.response.defer()
-
-    async def finish_setup_callback(self, interaction: discord.Interaction):
-        if not self.target_channel or not self.ru_channels or not self.en_channels:
-            await interaction.response.send_message(
-                "❌ Пожалуйста, выберите каналы для РУССКИХ и АНГЛИЙСКИХ (пункты 2 и 3) перед подтверждением!",
+        if not ru_channels or not en_channels:
+            await interaction.followup.send(
+                "❌ Не удалось распознать каналы! Убедитесь, что вы упомянули их через `#` (например, `#чат`).",
                 ephemeral=True
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
+        # 3. Удаление старого сообщения пикера (если включено)
+        delete_old = self.delete_old_input.value.strip().lower() in ["да", "yes", "true", "1", "+", ""]
+        if delete_old:
+            # Ищем предыдущие сохранённые сообщения пикера на этом сервере
+            to_delete = []
+            for mid, info in list(multilang_data.items()):
+                if info.get("guild_id") == guild.id or info.get("channel_id") == target_channel.id:
+                    to_delete.append(mid)
 
+            for mid in to_delete:
+                try:
+                    old_msg = await target_channel.fetch_message(int(mid))
+                    await old_msg.delete()
+                except Exception:
+                    pass
+                multilang_data.pop(mid, None)
+            save_json(DATA_FILE, multilang_data)
+
+        # 4. Создаем или находим роли
         ru_role_name = "russian channels / русские каналы"
         en_role_name = "english channels / английские каналы"
 
@@ -222,65 +222,64 @@ class MultiLangSetupView(discord.ui.View):
                 await interaction.followup.send("❌ У бота нет прав управлять ролями!", ephemeral=True)
                 return
 
-        # Настраиваем доступы к каналам
+        # 5. Настраиваем доступы к каналам
         try:
-            for ch in self.ru_channels:
+            for ch in ru_channels:
                 await ch.set_permissions(guild.default_role, view_channel=False)
                 await ch.set_permissions(ru_role, view_channel=True)
 
-            for ch in self.en_channels:
+            for ch in en_channels:
                 await ch.set_permissions(guild.default_role, view_channel=False)
                 await ch.set_permissions(en_role, view_channel=True)
         except discord.Forbidden:
-            await interaction.followup.send("⚠️ Роли созданы, но у бота не хватило прав изменить видимость каналов! Поднимите роль бота выше в списке ролей.", ephemeral=True)
+            await interaction.followup.send(
+                "⚠️ Роли созданы, но у бота не хватило прав изменить видимость каналов! Поднимите роль бота выше в списке ролей.",
+                ephemeral=True
+            )
 
+        # 6. Отправляем красивый пикер
         embed = discord.Embed(
             title="🌐 Выбор языка / Language Selection",
             description=(
                 "**Каналы с какими языками вы хотите видеть?**\n"
-                "🇷🇺 — Нажмите, чтобы открыть русские каналы.\n\n"
+                "🇷🇺 — Нажмите на реакцию, чтобы открыть русские каналы.\n\n"
                 "**Which language channels do you want to see?**\n"
                 "🇬🇧 — React to get access to English channels."
             ),
             color=discord.Color.gold()
         )
-        msg = await self.target_channel.send(embed=embed)
+        msg = await target_channel.send(embed=embed)
         await msg.add_reaction("🇷🇺")
         await msg.add_reaction("🇬🇧")
 
+        # 7. Сохраняем информацию
         multilang_data[str(msg.id)] = {
+            "guild_id": guild.id,
+            "channel_id": target_channel.id,
             "ru_role_id": ru_role.id,
             "en_role_id": en_role.id
         }
         save_json(DATA_FILE, multilang_data)
 
-        for child in self.children:
-            child.disabled = True
-        await interaction.edit_original_response(
-            content=f"🎉 **Все готово!**\n- Сообщение отправлено в {self.target_channel.mention}\n- Роли `{ru_role_name}` и `{en_role_name}` созданы и настроены!",
-            view=self
+        ru_mentions = ", ".join([ch.mention for ch in ru_channels])
+        en_mentions = ", ".join([ch.mention for ch in en_channels])
+
+        await interaction.followup.send(
+            f"🎉 **Настройка завершена!**\n"
+            f"- Пикер опубликован в: {target_channel.mention}\n"
+            f"- Русские каналы ({len(ru_channels)}): {ru_mentions}\n"
+            f"- Английские каналы ({len(en_channels)}): {en_mentions}\n"
+            f"- Роли настроены и подключены к реакциям!",
+            ephemeral=True
         )
 
-@bot.tree.command(name="multilangsetup", description="Мастер быстрой настройки каналов по языкам с реакциями")
+@bot.tree.command(name="multilangsetup", description="Открыть форму настройки языковых каналов и реакций")
 async def slash_multilangsetup(interaction: discord.Interaction):
     if not check_member_admin(interaction.user):
         await interaction.response.send_message("❌ У вас нет роли 'Права Администратора'!", ephemeral=True)
         return
 
-    text_channels = [ch for ch in interaction.guild.text_channels]
-    view = MultiLangSetupView(interaction.channel, text_channels)
-
-    embed = discord.Embed(
-        title="🛠 Настройка языковых каналов",
-        description=(
-            "1. Выберите канал (по умолчанию стоит **Текущий канал** 📍).\n"
-            "2. Выберите все русские каналы.\n"
-            "3. Выберите все английские каналы.\n"
-            "4. Нажмите зелёную кнопку для применения."
-        ),
-        color=discord.Color.blue()
-    )
-    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    await interaction.response.send_modal(MultiLangSetupModal())
 
 # --- Обработка реакций ---
 @bot.event
